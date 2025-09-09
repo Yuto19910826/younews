@@ -1,0 +1,161 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+// --- Utility helpers -------------------------------------------------------
+const save = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+const load = (key, fallback) => {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+};
+
+// Basic RSS parser (RSS 2.0 / Atom subset)
+function parseFeed(xmlText, url) {
+  const parser = new DOMParser();
+  const xml = parser.parseFromString(xmlText, "text/xml");
+  const isAtom = xml.querySelector("feed");
+  const items = isAtom ? Array.from(xml.querySelectorAll("entry")) : Array.from(xml.querySelectorAll("item"));
+  const articles = items.map((item) => {
+    const get = (sel) => item.querySelector(sel)?.textContent?.trim() || "";
+    const title = get(isAtom ? "title" : "title");
+    const link = get(isAtom ? "link[href]" : "link") || item.querySelector("link")?.getAttribute?.("href") || "";
+    const pubStr = get(isAtom ? "updated, published" : "pubDate") || get("updated") || get("published");
+    const pubDate = pubStr ? new Date(pubStr) : new Date();
+    const content = get(isAtom ? "content" : "description");
+    const source = new URL(url).hostname.replace(/^www\./, "");
+    return { id: `${source}-${title.slice(0,64)}-${pubDate.getTime()}`,
+             title: title || "(no title)", link, pubDate: +pubDate, source, summary: content };
+  });
+  return articles;
+}
+
+async function fetchFeed(url, useProxy) {
+  const target = useProxy ? `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}` : url;
+  const res = await fetch(target, { headers: { "accept": "application/xml,text/xml,application/rss+xml,*/*" }});
+  if (!res.ok) throw new Error(`Failed to fetch: ${res.status}`);
+  const text = await res.text();
+  return parseFeed(text, url);
+}
+
+// Sample offline data as a graceful fallback
+const SAMPLE = [
+  { id: "demo-1", title: "Demo: Customizable News Dashboard",
+    link: "https://example.com/demo-news",
+    pubDate: Date.now() - 3600e3,
+    source: "demo.local",
+    summary: "This is example content. Add feeds and tailor filters to see your personalized stream." },
+  { id: "demo-2", title: "How to Add RSS Feeds",
+    link: "https://example.com/how-to-rss",
+    pubDate: Date.now() - 7200e3,
+    source: "demo.local",
+    summary: "Paste RSS/Atom URLs (e.g., BBC, Reuters) and enable the CORS proxy if needed." },
+];
+
+const DEFAULT_TOPICS = [
+  "Ukraine","Politics","Business","Tech","Science","World","Europe","U.S.","Asia","Culture","Sports"
+];
+
+const DEFAULT_STATE = {
+  feeds: [
+    { url: "https://feeds.bbci.co.uk/news/world/rss.xml", enabled: true },
+    { url: "https://feeds.reuters.com/reuters/worldNews", enabled: true },
+  ],
+  useProxy: true,
+  topics: ["World","Politics","Ukraine"],
+  include: "",
+  exclude: "",
+  blocklist: [],
+  layout: "cards", // or "list"
+  sort: "newest", // or "source"
+};
+
+function Badge({ active, onClick, children }) {
+  return (
+    <button onClick={onClick}
+      className={`px-3 py-1 rounded-full border text-sm transition ${active ? "bg-black text-white border-black" : "bg-white hover:bg-gray-100 border-gray-300"}`}>
+      {children}
+    </button>
+  );
+}
+
+function ArticleCard({ a }) {
+  return (
+    <a href={a.link} target="_blank" rel="noreferrer"
+       className="block rounded-2xl border p-4 hover:shadow-md transition bg-white">
+      <div className="text-xs text-gray-500 flex items-center gap-2">
+        <span className="font-medium">{a.source}</span>
+        <span>•</span>
+        <time>{new Date(a.pubDate).toLocaleString()}</time>
+      </div>
+      <h3 className="mt-2 text-lg font-semibold leading-snug">{a.title}</h3>
+      {a.summary && (
+        <p className="mt-2 text-gray-600 line-clamp-3" dangerouslySetInnerHTML={{ __html: a.summary }} />
+      )}
+    </a>
+  );
+}
+
+export default function App() {
+  const [state, setState] = useState(() => load("newsPrefs", DEFAULT_STATE));
+  const [articles, setArticles] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const feedInputRef = useRef(null);
+
+  useEffect(() => { save("newsPrefs", state); }, [state]);
+
+  const loadAll = async () => {
+    setLoading(true); setError("");
+    try {
+      const enabled = state.feeds.filter(f => f.enabled);
+      const results = await Promise.allSettled(enabled.map(f => fetchFeed(f.url, state.useProxy)));
+      let merged = [];
+      results.forEach((r, i) => {
+        if (r.status === "fulfilled") merged = merged.concat(r.value);
+      });
+      if (!merged.length) merged = SAMPLE;
+      setArticles(merged);
+    } catch (e) {
+      setError(String(e));
+      setArticles(SAMPLE);
+    } finally { setLoading(false); }
+  };
+
+  useEffect(() => { loadAll(); // initial
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const filtered = useMemo(() => {
+    const inc = state.include.toLowerCase();
+    const exc = state.exclude.toLowerCase();
+    const chosenTopics = new Set(state.topics.map(t => t.toLowerCase()));
+    const blocked = new Set(state.blocklist.map(s => s.toLowerCase()));
+
+    let list = articles.filter(a => !blocked.has(a.source.toLowerCase()));
+
+    if (state.topics.length) {
+      list = list.filter(a => {
+        const blob = `${a.title} ${a.summary}`.toLowerCase();
+        // Match if any topic keyword is present
+        return Array.from(chosenTopics).some(t => blob.includes(t));
+      });
+    }
+    if (inc) {
+      list = list.filter(a => (a.title + " " + a.summary).toLowerCase().includes(inc));
+    }
+    if (exc) {
+      list = list.filter(a => !(a.title + " " + a.summary).toLowerCase().includes(exc));
+    }
+
+    // de-duplicate by title+source
+    const seen = new Set();
+    list = list.filter(a => {
+      const key = `${a.source}|${a.title}`;
+      if (seen.has(key)) return false; seen.add(key); return true;
+    });
+
+    if (state.sort === "newest") list.sort((a,b) => b.pubDate - a.pubDate);
+    if (state.sort === "source") list.sort((a,b) => a.source.localeCompare(b.source));
+    return list;
+  }, [articles, state]);
+
+  const addFeed = () => {
+    const url = feedInputRef.current?.value?.trim();
+    if
